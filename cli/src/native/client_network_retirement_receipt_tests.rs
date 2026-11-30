@@ -164,6 +164,7 @@ fn enroll(network: &Arc<ClientNetwork>, session: &str, root: &str, active: bool)
             active_page: active,
         },
         configuration_ready: tokio::sync::watch::channel(true).0,
+        fetch_enabled: true,
     };
     {
         network
