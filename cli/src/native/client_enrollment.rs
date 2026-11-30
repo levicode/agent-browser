@@ -11,7 +11,7 @@ use super::client_app_events::{AppNavigationContext, AppNavigationKind};
 use super::client_browser::{
     BrowserExecutionLease, ExecutionGate, InitializationAccess, LifecycleInitialization,
 };
-use super::client_network::{ApplicationSession, ClientNetwork};
+use super::client_network::{ApplicationSession, ClientNetwork, SessionNetworkKind};
 use super::client_page::ClientPageState;
 use super::client_protocol::ProtocolError;
 use super::client_session::{CancelSignal, ObservedOperationFailure, OperationLease};
@@ -5375,19 +5375,25 @@ impl ClientEnrollment {
         #[cfg(test)]
         self.pause_component_boundary(CaptureTestPoint::BeforeNetworkPreparationBoundary, op)
             .await?;
-        if entry.kind == "service_worker" {
-            self.network
-                .prepare_service_worker_session_initialization(
-                    ApplicationSession {
-                        session_id: entry.session.clone(),
-                        root_page_session: entry.root.clone(),
-                        active_page: active,
-                    },
-                    op,
-                    admission,
-                )
-                .await
-                .map_err(|failure| self.initialization_component_failure(failure))?;
+        let network_kind = match entry.kind.as_str() {
+            "worker" => SessionNetworkKind::DedicatedWorker,
+            "service_worker" => SessionNetworkKind::ServiceWorker,
+            _ => SessionNetworkKind::Standard,
+        };
+        self.network
+            .prepare_session(
+                ApplicationSession {
+                    session_id: entry.session.clone(),
+                    root_page_session: entry.root.clone(),
+                    active_page: active,
+                },
+                op,
+                admission,
+                network_kind,
+            )
+            .await
+            .map_err(|failure| self.initialization_component_failure(failure))?;
+        if network_kind == SessionNetworkKind::ServiceWorker {
             // Browser-side controls and descendant attachment are installed
             // before startup. Renderer-domain replies may depend on the
             // browser-side resume callback, so they form one retained batch.
@@ -5488,18 +5494,6 @@ impl ClientEnrollment {
                 }
             }
         } else {
-            self.network
-                .configure_session_observed_initialization(
-                    ApplicationSession {
-                        session_id: entry.session.clone(),
-                        root_page_session: entry.root.clone(),
-                        active_page: active,
-                    },
-                    op,
-                    admission,
-                )
-                .await
-                .map_err(|failure| self.initialization_component_failure(failure))?;
             if paused_new_page {
                 // Install the future-document init scripts immediately after
                 // the network boundary and before the remaining setup. This
@@ -10464,7 +10458,13 @@ mod tests {
                         if mode=="late-borrowed" && method=="Fetch.disable" {
                             socket.send(Message::Text(json!({"method":"Target.attachedToTarget","params":{"sessionId":"late-borrowed","waitingForDebugger":true,"targetInfo":{"targetId":"late-host-popup","browserContextId":"owned-context","type":"page","openerId":"initial-target"}}}).to_string())).await.unwrap();
                         }
-                        if (mode=="fail-remove-script" && method=="Page.removeScriptToEvaluateOnNewDocument") || (mode=="fail-fetch" && method=="Fetch.enable") || (mode=="detach-fallback" && method=="Target.detachFromTarget" && detach_count==1) {
+                        if (mode=="dedicated-worker-network" && request["sessionId"]=="dedicated-session"
+                            && matches!(method,"Fetch.enable"|"Fetch.disable")) || (mode=="fail-fetch" && method=="Fetch.enable") {
+                            socket.send(Message::Text(json!({"id":request["id"],"sessionId":request["sessionId"],
+                                "error":{"code":-32601,"message":format!("'{method}' wasn't found")}}).to_string())).await.unwrap();
+                            continue;
+                        }
+                        if (mode=="fail-remove-script" && method=="Page.removeScriptToEvaluateOnNewDocument") || (mode=="detach-fallback" && method=="Target.detachFromTarget" && detach_count==1) {
                             socket.send(Message::Text(json!({"id":request["id"],"error":{"code":-32000,"message":"synthetic injected failure"}}).to_string())).await.unwrap();continue;
                         }
                         if (mode=="first-request" || mode=="large-first-request" || mode=="hold-timezone" || (mode=="popup-held-dispose" && request["sessionId"]=="popup-session")) && method=="Fetch.enable" {
@@ -10567,9 +10567,11 @@ mod tests {
                         };
                         if method=="Target.getTargets" {if let Some(infos)=result.get_mut("targetInfos").and_then(Value::as_array_mut) {infos.retain(|info|!closed_targets.contains(info["targetId"].as_str().unwrap()) && !(mode=="late-popup" && info["targetId"]=="queued-popup" && !closed_targets.contains("initial-target")));}}
                         let mut response = json!({"id":request["id"],"result":result});
-                        // Owner-retirement tests use managed flattened sessions. Their
-                        // successful replies must preserve exact session correlation.
-                        if (mode.starts_with("owner-retirement") || mode.starts_with("sw-startup-") || mode=="observer-controlled-acks" || mode.starts_with("iframe-") || mode=="eval-network-watermark") && request.get("sessionId").is_some() {
+                        // These fixtures require exact session correlation for
+                        // managed flattened commands or service-worker startup.
+                        if (mode.starts_with("owner-retirement") || mode.starts_with("sw-startup-") || mode.starts_with("iframe-")
+                            || matches!(mode, "observer-controlled-acks" | "eval-network-watermark" | "dedicated-worker-network"))
+                            && request.get("sessionId").is_some() {
                             response["sessionId"] = request["sessionId"].clone();
                         }
                         if socket.send(Message::Text(response.to_string())).await.is_err(){break;}
@@ -16170,6 +16172,173 @@ mod tests {
             entry["method"].as_str(),
             Some("Target.closeTarget" | "Target.createTarget" | "Target.disposeBrowserContext")
         )));
+        server.abort();
+    }
+    #[tokio::test]
+    async fn dedicated_worker_network_enrollment_and_cleanup() {
+        use super::super::{client_network::NetworkPolicy, client_protocol::ScopeState};
+        let targets = [
+            ("initial-target", "initial", "page", None, true),
+            (
+                "iframe-target",
+                "iframe-session",
+                "iframe",
+                Some("initial"),
+                true,
+            ),
+            (
+                "dedicated-target",
+                "dedicated-session",
+                "worker",
+                Some("initial"),
+                false,
+            ),
+            (
+                "shared-target",
+                "shared-session",
+                "shared_worker",
+                None,
+                true,
+            ),
+            (
+                "service-target",
+                "service-session",
+                "service_worker",
+                None,
+                true,
+            ),
+        ];
+        for borrowed in [false, true] {
+            let (mut owner, _notices, log, _emit, server, broker) =
+                fixture_with_broker("dedicated-worker-network").await;
+            if borrowed {
+                Arc::get_mut(&mut owner).unwrap().ownership =
+                    ScopeOwnership::BorrowedTargets(vec![
+                        "initial-target".into(),
+                        "shared-target".into(),
+                        "service-target".into(),
+                    ]);
+            }
+            {
+                let _gate = owner.config_gate.lock().await;
+                owner
+                    .network
+                    .update_policy(
+                        NetworkPolicy {
+                            bypass_service_worker: true,
+                        },
+                        &owner.operation(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            owner
+                .enroll_existing("initial-target", "initial", "page", &owner.operation())
+                .await
+                .unwrap();
+            for (target, session, kind, parent, _) in targets.into_iter().skip(1) {
+                owner
+                    .attached(attach("owned-context", target, session, kind, parent))
+                    .await
+                    .unwrap_or_else(|error| panic!("{kind} enrollment failed: {error:?}"));
+            }
+            for (target, _, kind, _, _) in targets {
+                assert!(
+                    owner.targets.owned_target(target).unwrap().capture_ready(),
+                    "{kind}"
+                );
+            }
+            assert_eq!(broker.health().unwrap().1, ScopeState::Usable);
+            {
+                let _gate = owner.config_gate.lock().await;
+                owner
+                    .network
+                    .update_policy(NetworkPolicy::default(), &owner.operation())
+                    .await
+                    .unwrap();
+            }
+            owner.close().await.unwrap();
+            let proof = owner.contain_owned_resources().await.unwrap();
+            owner.release_after_containment(proof).await.unwrap();
+            let outcome = owner.cleanup_outcome().unwrap();
+            assert!(outcome.owned_resources_contained);
+            assert_eq!(outcome.isolated_context_disposed, !borrowed);
+
+            let commands = log.lock().unwrap();
+            for (_, session, kind, _, intercepts) in targets {
+                let session_commands: Vec<_> = commands
+                    .iter()
+                    .filter(|request| request["sessionId"] == session)
+                    .collect();
+                let command = |method: &str| {
+                    session_commands
+                        .iter()
+                        .position(|request| request["method"] == method)
+                };
+                assert!(command("Network.enable").is_some(), "{kind}");
+                let bypass: Vec<_> = session_commands
+                    .iter()
+                    .filter(|request| request["method"] == "Network.setBypassServiceWorker")
+                    .map(|request| request["params"]["bypass"].as_bool().unwrap())
+                    .collect();
+                assert_eq!(bypass, [true, false], "{kind}");
+                let fetch_enable = command("Fetch.enable");
+                assert_eq!(fetch_enable.is_some(), intercepts, "{kind}");
+                if let Some(fetch_enable) = fetch_enable {
+                    assert_eq!(
+                        session_commands[fetch_enable]["params"],
+                        json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}],"handleAuthRequests":true}),
+                        "{kind}"
+                    );
+                }
+                let fetch_disable = command("Fetch.disable");
+                let network_disable = command("Network.disable");
+                assert_eq!(fetch_disable.is_some(), borrowed && intercepts, "{kind}");
+                assert_eq!(network_disable.is_some(), borrowed, "{kind}");
+                if let Some(fetch_disable) = fetch_disable {
+                    assert!(fetch_disable < network_disable.unwrap(), "{kind}");
+                }
+                if borrowed {
+                    assert!(
+                        outcome
+                            .borrowed_sessions_detached
+                            .iter()
+                            .any(|id| id == session),
+                        "{kind}"
+                    );
+                }
+            }
+            server.abort();
+        }
+    }
+    #[tokio::test]
+    async fn borrowed_cleanup_detaches_after_rejected_fetch_enable() {
+        use super::super::client_protocol::ScopeState;
+        let (mut owner, _notices, log, _emit, server, broker) =
+            fixture_with_broker("fail-fetch").await;
+        Arc::get_mut(&mut owner).unwrap().ownership =
+            ScopeOwnership::BorrowedTargets(vec!["initial-target".into()]);
+        assert_eq!(
+            owner
+                .enroll_existing("initial-target", "initial", "page", &owner.operation())
+                .await,
+            Err(ProtocolError::BrowserFailure)
+        );
+        assert_eq!(broker.health().unwrap().1, ScopeState::Quarantined);
+        assert!(owner.close().await.is_err());
+        let proof = owner.contain_owned_resources().await.unwrap();
+        owner.release_after_containment(proof).await.unwrap();
+        assert_eq!(
+            owner.cleanup_outcome().unwrap().borrowed_sessions_detached,
+            ["initial"]
+        );
+        let commands = log.lock().unwrap();
+        assert!(commands
+            .iter()
+            .any(|request| request["method"] == "Fetch.enable"));
+        assert!(commands
+            .iter()
+            .all(|request| request["method"] != "Fetch.disable"));
         server.abort();
     }
     #[tokio::test]

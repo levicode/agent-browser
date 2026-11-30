@@ -130,6 +130,7 @@ async fn fixture(ack: Ack) -> DialogFixture {
                 active_page: true,
             },
             configuration_ready: tokio::sync::watch::channel(true).0,
+            fetch_enabled: true,
         },
     );
     DialogFixture {

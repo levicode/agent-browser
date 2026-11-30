@@ -717,50 +717,9 @@ impl ClientNetwork {
         session: ApplicationSession,
         operation: &OperationLease,
     ) -> Result<(), ProtocolError> {
-        self.configure_session_observed(session, operation, None)
-            .await
-    }
-    pub(crate) async fn configure_session_observed(
-        &self,
-        session: ApplicationSession,
-        operation: &OperationLease,
-        admission: Option<&ServiceWorkerAdmission>,
-    ) -> Result<(), ProtocolError> {
-        self.configure_session_observed_initialization(session, operation, admission)
+        self.prepare_session(session, operation, None, SessionNetworkKind::Standard)
             .await
             .map_err(ObservedOperationFailure::into_protocol)
-    }
-    pub(crate) async fn configure_session_observed_initialization(
-        &self,
-        session: ApplicationSession,
-        operation: &OperationLease,
-        admission: Option<&ServiceWorkerAdmission>,
-    ) -> Result<(), ObservedOperationFailure> {
-        self.prepare_session(session, operation, admission, false)
-            .await
-    }
-
-    /// Service-worker security controls are browser-side and must acknowledge
-    /// before startup is released. Renderer-domain acknowledgements may need
-    /// that release, so enrollment completes those in its retained startup batch.
-    pub(crate) async fn prepare_service_worker_session(
-        &self,
-        session: ApplicationSession,
-        operation: &OperationLease,
-        admission: Option<&ServiceWorkerAdmission>,
-    ) -> Result<(), ProtocolError> {
-        self.prepare_service_worker_session_initialization(session, operation, admission)
-            .await
-            .map_err(ObservedOperationFailure::into_protocol)
-    }
-    pub(crate) async fn prepare_service_worker_session_initialization(
-        &self,
-        session: ApplicationSession,
-        operation: &OperationLease,
-        admission: Option<&ServiceWorkerAdmission>,
-    ) -> Result<(), ObservedOperationFailure> {
-        self.prepare_session(session, operation, admission, true)
-            .await
     }
 
     pub(crate) fn check_worker_startup(
@@ -826,12 +785,12 @@ impl ClientNetwork {
         self.broker.quarantine()
     }
 
-    async fn prepare_session(
+    pub(crate) async fn prepare_session(
         &self,
         session: ApplicationSession,
         operation: &OperationLease,
         admission: Option<&ServiceWorkerAdmission>,
-        service_worker: bool,
+        kind: SessionNetworkKind,
     ) -> Result<(), ObservedOperationFailure> {
         self.check()?;
         if operation.generation != self.scope.generation {
@@ -843,7 +802,7 @@ impl ClientNetwork {
             .lock()
             .map_err(|_| ProtocolError::ScopeUnavailable)?;
         let id = session.session_id.clone();
-        {
+        let registration = {
             let sink = self
                 .future_session_sink
                 .lock()
@@ -855,30 +814,77 @@ impl ClientNetwork {
             if sessions.len() >= 128 || sessions.contains_key(&id) {
                 return Err(ProtocolError::CapacityExceeded.into());
             }
-            let (configuration_ready, _) = tokio::sync::watch::channel(false);
+            let (configuration_ready, registration) = tokio::sync::watch::channel(false);
             sessions.insert(
                 id.clone(),
                 EnrolledSession {
                     sink: sink.clone(),
                     application: session,
                     configuration_ready,
+                    fetch_enabled: false,
                 },
             );
-        }
+            // Only retain the receiver so detach can close the readiness channel.
+            registration
+        };
+        let install_fetch = kind != SessionNetworkKind::DedicatedWorker;
         let result = tokio::time::timeout_at(operation.deadline.into(), async {
-            if !service_worker {
-                ServiceWorkerAdmission::observe(admission, WorkerAdmissionStep::NetworkEnable,
-                    self.client.send_command("Network.enable", Some(json!({"maxTotalBufferSize": self.blobs.producer_limit().saturating_mul(2), "maxResourceBufferSize": self.blobs.producer_limit()})), Some(&id))).await?;
+            if kind != SessionNetworkKind::ServiceWorker {
+                let params = json!({
+                    "maxTotalBufferSize": self.blobs.producer_limit().saturating_mul(2),
+                    "maxResourceBufferSize": self.blobs.producer_limit(),
+                });
+                ServiceWorkerAdmission::observe(
+                    admission,
+                    WorkerAdmissionStep::NetworkEnable,
+                    self.client
+                        .send_command("Network.enable", Some(params), Some(&id)),
+                )
+                .await?;
+                if policy.bypass_service_worker {
+                    ServiceWorkerAdmission::observe(
+                        admission,
+                        WorkerAdmissionStep::NetworkBypass,
+                        self.client.send_command(
+                            "Network.setBypassServiceWorker",
+                            Some(json!({"bypass":true})),
+                            Some(&id),
+                        ),
+                    )
+                    .await?;
+                }
             }
-            if policy.bypass_service_worker && !service_worker { ServiceWorkerAdmission::observe(admission, WorkerAdmissionStep::NetworkBypass,
-                self.client.send_command("Network.setBypassServiceWorker",Some(json!({"bypass":true})),Some(&id))).await?; }
-            ServiceWorkerAdmission::observe(admission, WorkerAdmissionStep::FetchEnable,
-                self.client.send_command("Fetch.enable", Some(json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}],"handleAuthRequests":true})), Some(&id))).await?;
+            if install_fetch {
+                let params = json!({
+                    "patterns": [{"urlPattern":"*","requestStage":"Request"}],
+                    "handleAuthRequests": true,
+                });
+                ServiceWorkerAdmission::observe(
+                    admission,
+                    WorkerAdmissionStep::FetchEnable,
+                    self.client
+                        .send_command("Fetch.enable", Some(params), Some(&id)),
+                )
+                .await?;
+            }
             Ok::<(), String>(())
-        }).await;
+        })
+        .await;
         if !matches!(result, Ok(Ok(()))) {
             self.broker.quarantine()?;
             return Err(ProtocolError::BrowserFailure.into());
+        }
+        if install_fetch {
+            // The ACK belongs to this registration, even if detach raced it.
+            let mut sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| ProtocolError::ScopeUnavailable)?;
+            if let Some(session) = sessions.get_mut(&id).filter(|session| {
+                registration.same_channel(&session.configuration_ready.subscribe())
+            }) {
+                session.fetch_enabled = true;
+            }
         }
         self.check().map_err(Into::into)
     }
@@ -2140,14 +2146,13 @@ impl ClientNetwork {
         if identity_scope != self.scope.identity_scope {
             return Err(ProtocolError::StaleScope);
         }
-        if !self
+        let fetch_enabled = self
             .sessions
             .lock()
             .map_err(|_| ProtocolError::CleanupFailed)?
-            .contains_key(session)
-        {
-            return Err(ProtocolError::StaleScope);
-        }
+            .get(session)
+            .ok_or(ProtocolError::StaleScope)?
+            .fetch_enabled;
         let pending: Vec<_> = self
             .pending_interceptions
             .lock()
@@ -2220,13 +2225,16 @@ impl ClientNetwork {
             }
         }
         for command in [
-            ScopeCleanupCommand::DisableFetch {
+            fetch_enabled.then(|| ScopeCleanupCommand::DisableFetch {
                 session: session.to_owned(),
-            },
-            ScopeCleanupCommand::DisableNetwork {
+            }),
+            Some(ScopeCleanupCommand::DisableNetwork {
                 session: session.to_owned(),
-            },
-        ] {
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if std::time::Instant::now() >= deadline {
                 failed = true;
                 break;
@@ -3845,6 +3853,18 @@ struct EnrolledSession {
     sink: ClientEventSink,
     application: ApplicationSession,
     configuration_ready: tokio::sync::watch::Sender<bool>,
+    fetch_enabled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionNetworkKind {
+    /// Pages, iframes and shared workers use Network and Fetch on their session.
+    Standard,
+    /// Network observes the worker. Its owning page handles Fetch interception.
+    DedicatedWorker,
+    /// Fetch must acknowledge before startup. Enrollment batches the Network
+    /// and Runtime commands with resume, which may unblock their ACKs.
+    ServiceWorker,
 }
 #[derive(Clone)]
 pub struct ApplicationSession {
@@ -4252,6 +4272,7 @@ mod bridge_tests {
                     active_page: true,
                 },
                 configuration_ready: tokio::sync::watch::channel(true).0,
+                fetch_enabled: true,
             },
         );
         (network, events, received, server)
@@ -4897,6 +4918,7 @@ mod bridge_tests {
                     active_page: true,
                 },
                 configuration_ready: tokio::sync::watch::channel(true).0,
+                fetch_enabled: true,
             },
         );
         let targets = super::super::client_targets::ClientTargets::new(
@@ -5691,10 +5713,15 @@ mod bridge_tests {
             root_page_session: "not-installed".into(),
             active_page: false,
         };
-        for worker in [false, true] {
+        let kinds = [
+            SessionNetworkKind::Standard,
+            SessionNetworkKind::DedicatedWorker,
+            SessionNetworkKind::ServiceWorker,
+        ];
+        for kind in kinds {
             assert!(matches!(
                 network
-                    .prepare_session(session(), &operation, None, worker)
+                    .prepare_session(session(), &operation, None, kind)
                     .await,
                 Err(ObservedOperationFailure::Operation(
                     ProtocolError::Cancelled
@@ -5708,10 +5735,10 @@ mod bridge_tests {
             ))
         ));
         operation.generation = network.scope.generation;
-        for worker in [false, true] {
+        for kind in kinds {
             assert!(matches!(
                 network
-                    .prepare_session(session(), &operation, None, worker)
+                    .prepare_session(session(), &operation, None, kind)
                     .await,
                 Err(ObservedOperationFailure::Stopped(_))
             ));
@@ -6308,6 +6335,7 @@ mod bridge_tests {
                             active_page: true,
                         },
                         configuration_ready: tokio::sync::watch::channel(true).0,
+                        fetch_enabled: true,
                     },
                 );
             }
@@ -6337,6 +6365,7 @@ mod bridge_tests {
                     active_page: false,
                 },
                 configuration_ready: tokio::sync::watch::channel(true).0,
+                fetch_enabled: true,
             },
         );
         network
